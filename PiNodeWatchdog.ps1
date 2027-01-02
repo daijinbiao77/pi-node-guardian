@@ -1,5 +1,5 @@
 ﻿# 笑笑派节点工作室-Pi节点守护管家 v4（看门狗）
-# 每30秒检查：Docker、Pi软件（含未响应假死）、节点容器、区块高度、磁盘空间
+# 每30秒检查：Docker、Pi软件（含未响应假死）、节点容器、内存、磁盘空间
 # 发现异常自动恢复并写日志。不会删除任何数据，不会重建容器。
 # 停止方法：关闭窗口，或按 Ctrl+C
 
@@ -11,7 +11,11 @@ $LastFix = @{}
 $HangCount = 0        # Pi 软件连续未响应次数
 $HangLimit = 2        # 连续2次（约1分钟）未响应就重启，快速恢复
 
+$script:LastLogMsg = ""
 function Log($msg) {
+    # 同一句话不重复刷屏：没问题时窗口安安静静，只有状态变化才出新行
+    if ($msg -eq $script:LastLogMsg) { return }
+    $script:LastLogMsg = $msg
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
     Write-Host $line
     Add-Content -Path $LogFile -Value $line -Encoding UTF8
@@ -47,33 +51,51 @@ function Start-DockerDesktop {
 }
 
 function Stop-DockerProcesses {
-    # 清理干净所有 Docker 后台进程，避免残留进程占内存、卡引擎
-    # 后台进程+应用全部结束：所有名字带 docker 的进程一个不留
+    # 强力清干净：先按进程名结束，再用 taskkill 补杀残留，最后单独终止 docker-desktop 这个 WSL 发行版
+    # Docker 界面进程已死时终止发行版不会弹报错窗；不关整个 WSL，不动其他 Linux
     Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match "docker" } | Stop-Process -Force -ErrorAction SilentlyContinue
-    Get-Process -Name "vpnkit" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+    foreach ($img in @("Docker Desktop.exe","com.docker.backend.exe","com.docker.build.exe","com.docker.dev-envs.exe","com.docker.service","vpnkit.exe")) {
+        & taskkill /F /IM $img 2>$null | Out-Null
+    }
+    Start-Sleep -Seconds 2
+    try { & wsl --terminate docker-desktop 2>$null | Out-Null } catch {}
     Start-Sleep -Seconds 3
     $left = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match "docker" })
     if ($left.Count -gt 0) {
-        Log "Docker 残留进程还没清干净：$(($left | ForEach-Object { $_.ProcessName }) -join ', ')，再杀一次"
-        $left | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 3
+        Log "Docker 残留进程还没清干净：$(($left | ForEach-Object { $_.ProcessName }) -join ', ')"
+    } else {
+        Log "Docker 进程已全部结束，docker-desktop 发行版已终止"
     }
 }
-function Restart-DockerDesktop {
-    Stop-DockerProcesses
-    return (Start-DockerDesktop)
+
+
+function Recover-DockerFull($reason) {
+    # 一次走完并验到引擎真正就绪才算恢复；没就绪自动再来，最多3轮，不用手动点
+    for ($round = 1; $round -le 3; $round++) {
+        Log "$reason：第 $round 轮恢复，结束 Docker 应用和全部后台进程（只结束 Docker 的），重新打开..."
+        Stop-DockerProcesses
+        Start-Sleep -Seconds 5
+        if (-not (Start-DockerDesktop)) {
+            Log "找不到 Docker Desktop 程序，请检查 Docker 是否安装"
+            return $false
+        }
+        if (Wait-DockerReady) { Log "Docker 已恢复正常运作（第 $round 轮）"; return $true }
+        Log "第 $round 轮没拉起来，自动进入下一轮"
+    }
+    Log "警告：3轮都没把 Docker 拉起来，请截图日志找阿乐（不要删镜像和数据）"
+    return $false
 }
 
 function Wait-DockerReady {
-    # 等引擎真正就绪，最多等3分钟；起不来就全清进程+关WSL再拉一次，确保能打开能运作
+    # 等引擎真正就绪，最多等3分钟；起不来就全清进程再拉一次，确保能打开能运作
     for ($i = 1; $i -le 18; $i++) {
         Start-Sleep -Seconds 10
         if (Test-Docker) { Log "Docker 引擎已就绪，正常运作"; return $true }
         if ($i -eq 9) {
-            Log "Docker 启动卡住1分半还没就绪，全清进程+关WSL释放内存后重新拉起..."
+            Log "Docker 启动卡住1分半还没就绪，全清进程后重新拉起..."
             Stop-DockerProcesses
-            try { & wsl --shutdown 2>$null | Out-Null } catch {}
-            Start-Sleep -Seconds 8
+            Start-Sleep -Seconds 5
             Start-DockerDesktop | Out-Null
         }
     }
@@ -106,7 +128,11 @@ function Get-PiProcesses {
 
 function Start-PiApp {
     $exe = Find-PiExe
-    if ($exe) { Start-Process $exe; return $true }
+    if ($exe) {
+        # Pi 软件自己的滚动日志不进守护窗口，窗口只显示守护管家的行
+        Start-Process $exe -RedirectStandardOutput "$env:TEMP\pi-app-out.log" -RedirectStandardError "$env:TEMP\pi-app-err.log"
+        return $true
+    }
     return $false
 }
 
@@ -122,23 +148,9 @@ function Test-ContainerRunning($name) {
 }
 
 
-function Get-BlockHeight {
-    # 查本地 Horizon 接口的最新区块高度，查不到返回 $null
-    try {
-        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:31401/" -TimeoutSec 10 -ErrorAction Stop
-        if ($resp.history_latest_ledger) { return [long]$resp.history_latest_ledger }
-        if ($resp.core_latest_ledger) { return [long]$resp.core_latest_ledger }
-        return $null
-    } catch { return $null }
-}
 
 Log "笑笑派节点工作室-Pi节点守护管家 v4 启动，每 $CheckSeconds 秒检查一次。关闭窗口即停止。"
-$seenContainer = $false
 $script:MemHighCount = 0
-$script:DockerFailCount = 0
-$LastBlock = $null
-$LastBlockTime = Get-Date
-$BlockStuckMinutes = 15   # 区块15分钟不涨判定同步卡死
 
 while ($true) {
     try {
@@ -146,39 +158,27 @@ while ($true) {
 
         # 1) Docker 引擎
         if (-not $dockerOk) {
-            $script:DockerFailCount++
-            if ($script:DockerFailCount -ge 4 -and (CanFix "wslshutdown")) {
-                Log "Docker 连续拉不起来，内存可能被 WSL 占满，执行 wsl --shutdown 强制释放内存..."
-                try { & wsl --shutdown 2>$null | Out-Null } catch {}
-                Start-Sleep -Seconds 8
-                Log "WSL 已关闭释放内存，重新拉起 Docker Desktop..."
-                Start-DockerDesktop | Out-Null
-                $script:DockerFailCount = 0
-                MarkFix "wslshutdown"; MarkFix "docker"
-            } elseif (CanFix "docker") {
+            if (CanFix "docker") {
                 $dockerProc = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match "docker" })
                 if ($dockerProc.Count -gt 0) {
-                    Log "Docker 引擎假死（命令无响应），后台进程和应用全部结束，关WSL释放内存，重新打开..."
-                    Stop-DockerProcesses
-                    try { & wsl --shutdown 2>$null | Out-Null } catch {}
-                    Start-Sleep -Seconds 8
-                    Start-DockerDesktop | Out-Null
-                    Wait-DockerReady | Out-Null
+                    # 引擎假死但后台进程还在：一次走完，不干等、不反复拉
+                    $ok = Recover-DockerFull "Docker 引擎假死（命令无响应）"
+                    if (-not $ok) { Log "这次没拉起来，5分钟后自动再试一次；反复失败请截图日志找阿乐" }
                 } else {
                     Log "Docker 没在跑，正在拉起 Docker Desktop..."
-                    if (Start-DockerDesktop) { Log "已启动 Docker Desktop，等它就绪" }
-                    else { Log "找不到 Docker Desktop 程序，请检查 Docker 是否安装" }
+                    if (Start-DockerDesktop) {
+                        $ok = Wait-DockerReady
+                        if (-not $ok) { Log "Docker 拉起后没就绪，5分钟后自动再试一次" }
+                    } else { Log "找不到 Docker Desktop 程序，请检查 Docker 是否安装" }
                 }
                 MarkFix "docker"
             }
         } else {
-            $script:DockerFailCount = 0
             # 2) 节点容器
             $foundAny = $false
             foreach ($name in @("testnet2", "mainnet", "pi-node")) {
                 if (Test-ContainerExists $name) {
                     $foundAny = $true
-                    $seenContainer = $true
                     if (-not (Test-ContainerRunning $name)) {
                         if (CanFix "container-$name") {
                             Log "容器 $name 没在跑，正在启动..."
@@ -192,58 +192,50 @@ while ($true) {
                 }
             }
             if (-not $foundAny) {
-                # 镜像在、容器不显示：分两步自动拉起
-                # 第一步重启 Docker；还不回来，第二步重启 Pi 软件，让 Pi 软件自己把容器建回来
-                # 不手动 docker run 重建，避免参数写错丢数据
-                if (CanFix "container-missing") {
-                    if (-not $script:MissingStage) { $script:MissingStage = 0 }
-                    $script:MissingStage++
-                    if ($script:MissingStage -eq 1) {
-                        Log "节点容器不显示（镜像还在）、区块不同步，第一步：Docker 全部退出（后台进程+应用全清）再重新拉起..."
-                        Stop-DockerProcesses
-                        try { & wsl --shutdown 2>$null | Out-Null } catch {}
-                        Start-Sleep -Seconds 8
-                        Log "Docker 已全部退出、内存已释放，正在重新拉起 Docker Desktop..."
-                        Start-DockerDesktop | Out-Null
-                        Log "Docker 已重新拉起，等引擎就绪，下轮检查容器和区块是否回来"
-                    } elseif ($script:MissingStage -eq 2) {
+                # 已知容器名一个都找不到。先分清：是真没容器，还是容器换了名字。
+                $allContainers = @(& docker ps -aq 2>$null)
+                if ($allContainers.Count -gt 0) {
+                    # 有别的容器在跑，名字不在已知列表里，不乱重启，只提醒一次
+                    if (CanFix "container-unknown") {
+                        Log "没找到已知节点容器（testnet2/mainnet/pi-node），但 Docker 里有其他容器，不自动处理，请截图 Docker 容器页找阿乐确认"
+                        MarkFix "container-unknown"
+                    }
+                } elseif (CanFix "container-missing") {
+                    # 镜像在、容器不显示：两步在同一次恢复里走完，中间不再等5分钟
+                    # 不手动 docker run 重建，避免参数写错丢数据
+                    Log "节点容器不显示（Docker 里一个容器都没有），第一步：Docker 全部退出再重新拉起..."
+                    $ok = Recover-DockerFull "容器不显示"
+                    $back = $false
+                    if ($ok) {
+                        Start-Sleep -Seconds 20
+                        foreach ($name in @("testnet2", "mainnet", "pi-node")) {
+                            if (Test-ContainerExists $name) { $back = $true }
+                        }
+                    }
+                    if ($back) {
+                        Log "容器已回来，下轮检查它是否正常运行"
+                    } else {
                         Log "容器还没回来，第二步：重启 Pi 软件，让它自己把容器拉起来..."
                         Get-PiProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
                         Start-Sleep -Seconds 5
-                        if (Start-PiApp) { Log "Pi 软件已重新打开，等它建容器" }
-                        else { Log "找不到 Pi 软件位置，请手动打开一次 Pi 软件" }
-                    } else {
-                        Log "警告：两步都试了容器还没回来，停止自动处理，请截图日志找阿乐人工排查（不要删镜像和数据）"
-                        $script:MissingStage = 0
+                        if (Start-PiApp) {
+                            Log "Pi 软件已重新打开，等60秒看容器回来没有..."
+                            Start-Sleep -Seconds 60
+                            foreach ($name in @("testnet2", "mainnet", "pi-node")) {
+                                if (Test-ContainerExists $name) { $back = $true }
+                            }
+                            if ($back) { Log "容器已回来，下轮检查它是否正常运行" }
+                            else { Log "警告：两步都试了容器还没回来，停止自动处理5分钟，请截图日志找阿乐人工排查（不要删镜像和数据）" }
+                        } else {
+                            Log "找不到 Pi 软件位置，请手动打开一次 Pi 软件"
+                        }
                     }
                     MarkFix "container-missing"
                 }
-            } else {
-                $script:MissingStage = 0
             }
 
 
-            # 3.5) 区块高度：窗口能点但区块不跳 = 假在线，重启容器
-            $block = Get-BlockHeight
-            if ($null -ne $block) {
-                if ($null -eq $LastBlock -or $block -gt $LastBlock) {
-                    $LastBlock = $block
-                    $LastBlockTime = Get-Date
-                } else {
-                    $stuckMin = ((Get-Date) - $LastBlockTime).TotalMinutes
-                    if ($stuckMin -ge $BlockStuckMinutes -and (CanFix "blockstuck")) {
-                        Log "区块卡死：高度 $block 已 $BlockStuckMinutes 分钟不涨，正在重启节点容器..."
-                        foreach ($name in @("testnet2", "mainnet", "pi-node")) {
-                            if ((Test-ContainerExists $name) -and (Test-ContainerRunning $name)) {
-                                & docker restart $name 2>$null | Out-Null
-                                Log "容器 $name 已重启，等区块恢复跳动"
-                            }
-                        }
-                        $LastBlockTime = Get-Date
-                        MarkFix "blockstuck"
-                    }
-                }
-            }
+
         }
 
         # 4) Pi 软件：没跑拉起，未响应假死重启
@@ -291,17 +283,17 @@ while ($true) {
                 $top = Get-Process -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
                 Log "内存占用 $usedPct%（第 $script:MemHighCount 次），连续3次将重启Docker释放内存。吃内存最多：$($top.ProcessName) $([math]::Round($top.WorkingSet64/1GB,1))GB"
                 if ($script:MemHighCount -ge 3 -and (CanFix "memfull")) {
-                    Log "内存满了，正在全清 Docker 进程并重启释放内存..."
-                    Restart-DockerDesktop | Out-Null
-                    Wait-DockerReady | Out-Null
-                    Log "内存释放完成，容器随后自动拉起"
+                    $ok = Recover-DockerFull "内存占用 $usedPct% 连续3次超92%"
+                    $os2 = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+                    if ($os2) {
+                        $afterPct = [math]::Round((1 - $os2.FreePhysicalMemory / $os2.TotalVisibleMemorySize) * 100)
+                        Log "内存处理完：处理前 $usedPct%，现在 $afterPct%。容器随后自动拉起"
+                    }
                     $script:MemHighCount = 0
-$script:DockerFailCount = 0
                     MarkFix "memfull"
                 }
             } else {
                 $script:MemHighCount = 0
-$script:DockerFailCount = 0
             }
         }
     } catch {
