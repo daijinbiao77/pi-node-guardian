@@ -2,7 +2,7 @@
 title Pi Node Guardian Installer
 net session >nul 2>&1
 if errorlevel 1 ( powershell -NoProfile -Command "Start-Process '%~f0' -Verb RunAs" & exit /b )
-powershell -NoProfile -Command "$s=Read-Host 'Enter password' -AsSecureString;$pw=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s));$h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($pw))).Replace('-','').ToLower();if($h -ne 'aaccb07233b3f87ae43c7a89766a952b2cd452e2ef61aee68d552a07ac9db169'){exit 1}"
+powershell -NoProfile -Command "$s=Read-Host ([char[]]@(35831,36755,20837,23494,30721,21551,21160,33050,26412) -join '') -AsSecureString;$pw=[Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s));$h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($pw))).Replace('-','').ToLower();if($h -ne 'aaccb07233b3f87ae43c7a89766a952b2cd452e2ef61aee68d552a07ac9db169'){exit 1}"
 if errorlevel 1 ( echo Wrong password. & pause & exit /b )
 set "DIR=%USERPROFILE%\PiNodeWatchdog"
 if not exist "%DIR%" mkdir "%DIR%"
