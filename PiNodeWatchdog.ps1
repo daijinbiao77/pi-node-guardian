@@ -166,6 +166,24 @@ function Fix-DuplicateNetwork {
     } catch {}
 }
 
+
+function Fix-DuplicateNetwork {
+    # 两个同名 pi-network_default 网络会让容器起不来（ambiguous报错）：删掉空的那个
+    try {
+        $nets = @(& docker network ls --format "{{.ID}} {{.Name}}" 2>$null | Where-Object { $_ -match "pi-network_default" })
+        if ($nets.Count -gt 1) {
+            foreach ($line in $nets) {
+                $id = ($line -split "\s+")[0]
+                $containers = & docker network inspect -f "{{json .Containers}}" $id 2>$null
+                if ($containers -eq "{}" -or $containers -eq "null") {
+                    Log "发现重复的 pi-network_default 网络，删掉空的那个 $id"
+                    & docker network rm $id 2>$null | Out-Null
+                }
+            }
+        }
+    } catch {}
+}
+
 Log "笑笑派节点工作室-Pi节点守护管家 v4 启动，每 $CheckSeconds 秒检查一次。关闭窗口即停止。"
 $script:MemHighCount = 0
 
@@ -191,6 +209,7 @@ while ($true) {
                 MarkFix "docker"
             }
         } else {
+            Fix-DuplicateNetwork
             # 2) 节点容器
             Fix-DuplicateNetwork
             $foundAny = $false
